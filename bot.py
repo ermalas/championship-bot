@@ -1,8 +1,6 @@
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -10,20 +8,21 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    Message, CallbackQuery,
-    ReplyKeyboardMarkup, KeyboardButton,
-    InlineKeyboardMarkup, InlineKeyboardButton
+    Message,
+    CallbackQuery,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton
 )
 
 # =====================================
 # НАСТРОЙКИ
 # =====================================
 
-TOKEN = "9160030267:AAE9cv4OB8yEVSEN3WJERCilWgVJ0oFfTT8"
+TOKEN = "9029796903:AAGeN_oN4BF7TdER89hYxnPC41HUhXeZdY0"
 ADMIN_GROUP_ID = -1004499808141
 OWNER_ID = 6521440750
-
-MOSCOW = ZoneInfo("Europe/Moscow")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -71,6 +70,7 @@ reasons = {
 # =====================================
 
 class Complaint(StatesGroup):
+    reason = State()
     player = State()
     description = State()
 
@@ -103,8 +103,8 @@ async def start(message: Message, state: FSMContext):
 
     await message.answer(
         "👋 Добро пожаловать в TMHelpBot!\n\n"
-        "🛡️ Система жалоб Transfer Market.\n\n"
-        "Выбери, на кого хочешь подать жалобу:",
+        "🛡️ Официальная система жалоб Transfer Market.\n\n"
+        "Выбери нужный раздел:",
         reply_markup=menu
     )
 
@@ -118,7 +118,7 @@ async def cancel(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "❌ Жалоба отменена.",
+        "❌ Подача жалобы отменена.",
         reply_markup=menu
     )
 
@@ -132,7 +132,8 @@ async def cheat_complaint(message: Message, state: FSMContext):
     await state.clear()
 
     await state.update_data(
-        category="🚫 Подозрение в читах"
+        category="🚫 Подозрение в читах",
+        reason="Подозрение в использовании читов"
     )
 
     await state.set_state(Complaint.player)
@@ -145,7 +146,7 @@ async def cheat_complaint(message: Message, state: FSMContext):
 
 
 # =====================================
-# ЖАЛОБЫ НА ИГРОКОВ И АДМИНИСТРАЦИЮ
+# ЖАЛОБЫ НА ИГРОКА И АДМИНИСТРАЦИЮ
 # =====================================
 
 @dp.message(F.text.in_(list(reasons.keys())))
@@ -155,9 +156,11 @@ async def choose_category(message: Message, state: FSMContext):
     category = message.text
 
     await state.update_data(category=category)
+    await state.set_state(Complaint.reason)
 
     await message.answer(
-        f"{category}\n\nВыбери причину жалобы:",
+        f"{category}\n\n"
+        "Выбери причину обращения:",
         reply_markup=reason_keyboard(category)
     )
 
@@ -187,13 +190,14 @@ async def choose_reason(callback: CallbackQuery, state: FSMContext):
         return
 
     await state.update_data(reason=reason)
+    await state.set_state(Complaint.player)
 
     await callback.answer()
-    await callback.message.answer(
-        "👤 Напиши Roblox Username нарушителя."
-    )
 
-    await state.set_state(Complaint.player)
+    await callback.message.answer(
+        "👤 Напиши Roblox Username игрока, "
+        "на которого подаёшь жалобу."
+    )
 
 
 # =====================================
@@ -203,17 +207,18 @@ async def choose_reason(callback: CallbackQuery, state: FSMContext):
 @dp.message(Complaint.player)
 async def get_player(message: Message, state: FSMContext):
     if not message.text:
-        await message.answer("Напиши ник текстом.")
+        await message.answer("Пожалуйста, напиши ник текстом.")
         return
 
     await state.update_data(player=message.text)
 
+    await state.set_state(Complaint.description)
+
     await message.answer(
         "📝 Теперь подробно опиши ситуацию.\n\n"
-        "Напиши, что именно произошло."
+        "Расскажи, что произошло и почему ты "
+        "подаёшь жалобу."
     )
-
-    await state.set_state(Complaint.description)
 
 
 # =====================================
@@ -223,7 +228,7 @@ async def get_player(message: Message, state: FSMContext):
 @dp.message(Complaint.description)
 async def get_description(message: Message, state: FSMContext):
     if not message.text:
-        await message.answer("Напиши описание текстом.")
+        await message.answer("Пожалуйста, опиши ситуацию текстом.")
         return
 
     data = await state.get_data()
@@ -238,7 +243,7 @@ async def get_description(message: Message, state: FSMContext):
         "🚨 НОВАЯ ЖАЛОБА\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         f"📂 Категория: {data['category']}\n"
-        f"📌 Причина: {data.get('reason', 'Не выбрана')}\n"
+        f"📌 Причина: {data['reason']}\n"
         f"👤 Нарушитель: {data['player']}\n"
         f"📝 Описание: {message.text}\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -272,7 +277,8 @@ async def get_description(message: Message, state: FSMContext):
         logging.exception("Ошибка отправки жалобы")
 
         await message.answer(
-            "❌ Не удалось отправить жалобу. Попробуй позже.",
+            "❌ Не удалось отправить заявку.\n"
+            "Попробуй немного позже.",
             reply_markup=menu
         )
 
@@ -280,9 +286,11 @@ async def get_description(message: Message, state: FSMContext):
         return
 
     await message.answer(
-        "✅ ТВОЯ ЖАЛОБА ОТПРАВЛЕНА!\n\n"
-        "Администрация Transfer Market рассмотрит её.\n\n"
-        "Спасибо за обращение! ❤️",
+        "✅ Спасибо за обращение!\n\n"
+        "Ваша заявка успешно отправлена администрации "
+        "Transfer Market.\n\n"
+        "Она будет рассмотрена в ближайшее время.\n\n"
+        "Благодарим за помощь проекту! ❤️",
         reply_markup=menu
     )
 
@@ -290,7 +298,7 @@ async def get_description(message: Message, state: FSMContext):
 
 
 # =====================================
-# РЕШЕНИЕ АДМИНИСТРАЦИИ
+# КНОПКИ АДМИНИСТРАЦИИ
 # =====================================
 
 @dp.callback_query(F.data.in_(["accept", "reject"]))
@@ -314,55 +322,22 @@ async def admin_decision(callback: CallbackQuery):
     )
 
     await callback.message.answer(result)
-    await callback.answer("Готово!")
+    await callback.answer("Решение сохранено!")
 
 
 # =====================================
-# РАСПИСАНИЕ 07:00 - 00:00 МСК
+# ЗАПУСК
 # =====================================
 
 async def main():
     logging.basicConfig(level=logging.INFO)
 
-    while True:
-        now = datetime.now(MOSCOW)
+    print("TMHelpBot успешно запущен!")
 
-        if now.hour < 7:
-            target = now.replace(
-                hour=7,
-                minute=0,
-                second=0,
-                microsecond=0
-            )
-
-            await asyncio.sleep(
-                (target - now).total_seconds()
-            )
-
-        polling = asyncio.create_task(
-            dp.start_polling(
-                bot,
-                drop_pending_updates=True
-            )
-        )
-
-        now = datetime.now(MOSCOW)
-
-        midnight = (
-            now + timedelta(days=1)
-        ).replace(
-            hour=0,
-            minute=0,
-            second=0,
-            microsecond=0
-        )
-
-        await asyncio.sleep(
-            (midnight - now).total_seconds()
-        )
-
-        await dp.stop_polling()
-        await polling
+    await dp.start_polling(
+        bot,
+        drop_pending_updates=True
+    )
 
 
 if __name__ == "__main__":
