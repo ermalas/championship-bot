@@ -1,6 +1,7 @@
 
 import asyncio
 import logging
+import os
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -20,11 +21,10 @@ from aiogram.types import (
 # НАСТРОЙКИ
 # =====================================
 
-TOKEN = "9029796903:AAGeN_oN4BF7TdER89hYxnPC41HUhXeZdY0"
+TOKEN = os.getenv("9029796903:AAGeN_oN4BF7TdER89hYxnPC41HUhXeZdY0")
 
 ADMIN_GROUP_ID = -1004499808141
 
-# ID всех администраторов
 ADMIN_IDS = [
     6521440750,
     8705699939,
@@ -34,6 +34,9 @@ ADMIN_IDS = [
     6463544523,
     5642293471,
 ]
+
+if not TOKEN:
+    raise ValueError("Не задан BOT_TOKEN!")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -71,6 +74,7 @@ reasons = {
         "Злоупотребление полномочиями",
         "Оскорбления",
         "Предвзятое отношение",
+        "Нарушение правил администрации",
         "Другое"
     ]
 }
@@ -113,9 +117,15 @@ async def start(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "👋 Добро пожаловать в TMHelpBot!\n\n"
-        "🛡️ Официальная система жалоб Transfer Market.\n\n"
-        "Выбери нужный раздел:",
+        "👋 НА СВЯЗИ TM SUPPORT!\n\n"
+        "Что-то пошло не так? Не получается решить "
+        "проблему самостоятельно?\n\n"
+        "Не переживай — расскажи нам о ситуации, "
+        "а команда Transfer Market займётся её рассмотрением.\n\n"
+        "👇 Выбери категорию обращения в меню ниже.\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⚽ TRANSFER MARKET\n"
+        "🛡️ SUPPORT SERVICE",
         reply_markup=menu
     )
 
@@ -129,7 +139,8 @@ async def cancel(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "❌ Подача жалобы отменена.",
+        "❌ Подача жалобы отменена.\n\n"
+        "Если понадобится помощь, мы будем ждать тебя!",
         reply_markup=menu
     )
 
@@ -150,7 +161,7 @@ async def cheat_complaint(message: Message, state: FSMContext):
     await state.set_state(Complaint.player)
 
     await message.answer(
-        "🚫 ЖАЛОБА НА ЧИТЫ\n\n"
+        "🚫 ПОДОЗРЕНИЕ В ЧИТАХ\n\n"
         "Напиши Roblox Username игрока, "
         "который подозревается в использовании читов."
     )
@@ -222,7 +233,6 @@ async def get_player(message: Message, state: FSMContext):
         return
 
     await state.update_data(player=message.text)
-
     await state.set_state(Complaint.description)
 
     await message.answer(
@@ -297,11 +307,11 @@ async def get_description(message: Message, state: FSMContext):
         return
 
     await message.answer(
-        "✅ Спасибо за обращение!\n\n"
-        "Ваша заявка успешно отправлена администрации "
+        "✅ СПАСИБО ЗА ОБРАЩЕНИЕ!\n\n"
+        "Твоя жалоба успешно передана администрации "
         "Transfer Market.\n\n"
-        "Она будет рассмотрена в ближайшее время.\n\n"
-        "Благодарим за помощь проекту! ❤️",
+        "Ожидай рассмотрения обращения.\n\n"
+        "⚽ Благодарим за помощь проекту!",
         reply_markup=menu
     )
 
@@ -341,7 +351,7 @@ async def admin_decision(callback: CallbackQuery):
 
 
 # =====================================
-# ЗАПУСК БОТА
+# ЗАПУСК
 # =====================================
 
 async def main():
