@@ -1,245 +1,308 @@
 
-import os
-import sqlite3
-from datetime import datetime
+import asyncio
+import logging
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
-from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiogram.types import (
+    Message, CallbackQuery,
+    ReplyKeyboardMarkup, KeyboardButton,
+    InlineKeyboardMarkup, InlineKeyboardButton
+)
 
-TOKEN = os.environ 9136302825:AAHUiId73Wu4I9PM-EwreWYWwQrkTXCNTXE
-OWNER_ID = int(os.environ 6521440750
-ADMIN_GROUP_ID = int(os.environ -5303157472
-WEBHOOK_SECRET = os.environ championship_secret_2026_abc123
+# ========== НАСТРОЙКИ ==========
 
-BASE_URL = os.environ["RENDER_EXTERNAL_URL"]
-WEBHOOK_PATH = "/webhook"
+TOKEN = "9160030267:AAE9cv4OB8yEVSEN3WJERCilWgVJ0oFfTT8"
+ADMIN_GROUP_ID = -1004499808141
+OWNER_ID = 6521440750
 
-ADMIN_USER_IDS = {OWNER_ID}
+MOSCOW = ZoneInfo("Europe/Moscow")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-db = sqlite3.connect("championship.db")
-db.execute("""
-CREATE TABLE IF NOT EXISTS tickets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    username TEXT,
-    category TEXT,
-    created_at TEXT
-)
-""")
-db.commit()
+# ========== МЕНЮ ==========
 
 menu = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="⚖️ Жалобы на судейство")],
-        [KeyboardButton(text="🛡️ Запрос на админа/судью")],
-        [KeyboardButton(text="💬 Свой вопрос")],
-        [KeyboardButton(text="🚨 Жалобы на админов")]
+        [KeyboardButton(text="🚫 Жалоба на читы")],
+        [KeyboardButton(text="⚠️ Жалоба на игрока")],
+        [KeyboardButton(text="🛡️ Жалоба на администрацию")]
     ],
     resize_keyboard=True
 )
 
-categories = [
-    "⚖️ Жалобы на судейство",
-    "🛡️ Запрос на админа/судью",
-    "💬 Свой вопрос",
-    "🚨 Жалобы на админов"
-]
+reasons = {
+    "🚫 Жалоба на читы": [
+        "Speed Hack", "Fly Hack",
+        "Auto Farm", "Другие читы"
+    ],
+    "⚠️ Жалоба на игрока": [
+        "Обман / скам", "Оскорбления",
+        "Мошенничество при обмене",
+        "Нарушение правил", "Другое"
+    ],
+    "🛡️ Жалоба на администрацию": [
+        "Несправедливый бан",
+        "Злоупотребление полномочиями",
+        "Оскорбления",
+        "Предвзятое отношение",
+        "Другое"
+    ]
+}
 
-class Support(StatesGroup):
-    waiting_message = State()
+class Complaint(StatesGroup):
+    reason = State()
+    player = State()
+    description = State()
+    evidence = State()
 
-def is_admin(message: Message):
-    return (
-        message.from_user is not None
-        and message.from_user.id in ADMIN_USER_IDS
+
+def reason_keyboard(category):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(
+                text=reason,
+                callback_data=f"reason:{i}"
+            )]
+            for i, reason in enumerate(reasons[category])
+        ]
     )
 
-async def send_to_admins(message: Message, ticket_id: int, category: str):
-    user = message.from_user
-    username = f"@{user.username}" if user.username else "Не указан"
 
-    info = (
-        "🏆 CHAMPIONSHIP | НОВОЕ ОБРАЩЕНИЕ\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🎫 Номер: #{ticket_id}\n"
-        f"📂 Категория: {category}\n"
-        f"👤 Игрок: {user.full_name}\n"
-        f"🔗 Username: {username}\n"
-        f"🆔 ID: {user.id}\n"
-        f"🕒 Время: {datetime.now().strftime('%d.%m.%Y %H:%M')}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "📩 Сообщение игрока находится ниже.\n\n"
-        f"/reply {ticket_id} Ваш ответ"
-    )
-
-    for destination in {OWNER_ID, ADMIN_GROUP_ID}:
-        try:
-            await bot.send_message(destination, info)
-            await bot.copy_message(
-                chat_id=destination,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id
-            )
-        except Exception as error:
-            print(f"Ошибка отправки {destination}: {error}")
+# ========== СТАРТ ==========
 
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "🏆 CHAMPIONSHIP\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        "Привет! 👋\n\n"
-        "Ты написал в поддержку футбольной лиги CHAMPIONSHIP!\n\n"
-        "Выбери, что ты хочешь написать, в нижнем меню.\n\n"
-        "📩 Все обращения поступают администрации.\n"
-        "⚖️ Каждое обращение рассматривается отдельно.\n\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "OFFICIAL LEAGUE SUPPORT",
+        "👋 Добро пожаловать в TMHelpBot!\n\n"
+        "Официальная система жалоб Transfer Market.\n\n"
+        "Выбери категорию:",
         reply_markup=menu
     )
 
-@dp.message(F.text.in_(categories))
-async def choose_category(message: Message, state: FSMContext):
-    await state.update_data(category=message.text)
-    await state.set_state(Support.waiting_message)
-    await message.answer(
-        "📩 НОВОЕ ОБРАЩЕНИЕ\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"Выбрана категория:\n{message.text}\n\n"
-        "✍️ Теперь отправь своё обращение.\n\n"
-        "Можешь отправить текст, фотографию или видео.\n\n"
-        "После отправки оно будет передано администрации.",
-        reply_markup=menu
-    )
-
-@dp.message(Support.waiting_message)
-async def receive_message(message: Message, state: FSMContext):
-    if message.text and message.text.startswith("/"):
-        await message.answer("Сначала отправь обращение или выбери категорию.")
-        return
-
-    data = await state.get_data()
-    category = data["category"]
-
-    username = message.from_user.username or ""
-
-    cursor = db.execute(
-        """
-        INSERT INTO tickets (user_id, username, category, created_at)
-        VALUES (?, ?, ?, ?)
-        """,
-        (
-            message.from_user.id,
-            username,
-            category,
-            datetime.now().isoformat()
-        )
-    )
-
-    ticket_id = cursor.lastrowid
-    db.commit()
-
-    await send_to_admins(message, ticket_id, category)
-
-    await message.answer(
-        "✅ ОБРАЩЕНИЕ ОТПРАВЛЕНО!\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"🎫 Номер обращения: #{ticket_id}\n\n"
-        "Твоё обращение передано администрации CHAMPIONSHIP.\n\n"
-        "Ожидай ответа в этом боте.\n\n"
-        "Спасибо за обращение! 🏆",
-        reply_markup=menu
-    )
-
-    await state.clear()
-
-@dp.message(Command("reply"))
-async def admin_reply(message: Message):
-    if not is_admin(message):
-        await message.answer("⛔ У тебя нет доступа к этой команде.")
-        return
-
-    parts = (message.text or "").split(maxsplit=2)
-
-    if len(parts) < 3:
-        await message.answer(
-            "Используй:\n/reply НОМЕР ТЕКСТ"
-        )
-        return
-
-    try:
-        ticket_id = int(parts[1])
-    except ValueError:
-        await message.answer("Номер обращения должен быть числом.")
-        return
-
-    answer = parts[2]
-
-    ticket = db.execute(
-        "SELECT user_id FROM tickets WHERE id = ?",
-        (ticket_id,)
-    ).fetchone()
-
-    if not ticket:
-        await message.answer("❌ Обращение не найдено.")
-        return
-
-    try:
-        await bot.send_message(
-            ticket[0],
-            "🏆 CHAMPIONSHIP | ОТВЕТ АДМИНИСТРАЦИИ\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f"🎫 Обращение: #{ticket_id}\n\n"
-            f"💬 Ответ:\n{answer}\n\n"
-            "━━━━━━━━━━━━━━━━━━"
-        )
-        await message.answer(
-            f"✅ Ответ на обращение #{ticket_id} отправлен игроку."
-        )
-    except Exception as error:
-        await message.answer(f"❌ Не удалось отправить ответ: {error}")
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "❌ Создание обращения отменено.",
+        "❌ Жалоба отменена.",
         reply_markup=menu
     )
 
-async def on_startup(app):
-    await bot.set_webhook(
-        url=BASE_URL + WEBHOOK_PATH,
-        secret_token=WEBHOOK_SECRET
+
+# ========== ВЫБОР КАТЕГОРИИ ==========
+
+@dp.message(F.text.in_(list(reasons.keys())))
+async def choose_category(message: Message, state: FSMContext):
+    await state.clear()
+    category = message.text
+
+    await state.update_data(category=category)
+    await state.set_state(Complaint.reason)
+
+    await message.answer(
+        "Выбери причину жалобы:",
+        reply_markup=reason_keyboard(category)
     )
-    print("CHAMPIONSHIP SUPPORT запущен!")
+
+
+@dp.callback_query(F.data.startswith("reason:"))
+async def choose_reason(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    category = data.get("category")
+
+    if category not in reasons:
+        await callback.answer("Начни заново через /start", show_alert=True)
+        await state.clear()
+        return
+
+    try:
+        index = int(callback.data.split(":")[1])
+        reason = reasons[category][index]
+    except (ValueError, IndexError):
+        await callback.answer("Ошибка выбора")
+        return
+
+    await state.update_data(reason=reason)
+    await state.set_state(Complaint.player)
+
+    await callback.answer()
+    await callback.message.answer(
+        "👤 Напиши Roblox Username нарушителя."
+    )
+
+
+# ========== НИК ИГРОКА ==========
+
+@dp.message(Complaint.player)
+async def get_player(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Отправь ник текстом.")
+        return
+
+    await state.update_data(player=message.text)
+    await state.set_state(Complaint.description)
+
+    await message.answer("📝 Опиши подробно, что произошло.")
+
+
+# ========== ОПИСАНИЕ ==========
+
+@dp.message(Complaint.description)
+async def get_description(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Отправь описание текстом.")
+        return
+
+    await state.update_data(description=message.text)
+    await state.set_state(Complaint.evidence)
+
+    await message.answer(
+        "📎 Отправь фото, видео, файл или ссылку.\n\n"
+        "Если доказательств нет, напиши «Нет»."
+    )
+
+
+# ========== ДОКАЗАТЕЛЬСТВА ==========
+
+@dp.message(Complaint.evidence)
+async def get_evidence(message: Message, state: FSMContext):
+    if message.text:
+        evidence = message.text
+    elif message.photo:
+        evidence = "Фото приложено"
+    elif message.video:
+        evidence = "Видео приложено"
+    elif message.document:
+        evidence = "Файл приложен"
+    else:
+        await message.answer("Отправь фото, видео, файл или текст.")
+        return
+
+    data = await state.get_data()
+
+    username = (
+        f"@{message.from_user.username}"
+        if message.from_user.username else "Не указан"
+    )
+
+    report = (
+        "🚨 НОВАЯ ЖАЛОБА\n"
+        "━━━━━━━━━━━━━━━━\n\n"
+        f"📂 Категория: {data['category']}\n"
+        f"📌 Причина: {data['reason']}\n"
+        f"👤 Нарушитель: {data['player']}\n"
+        f"📝 Описание: {data['description']}\n"
+        f"📎 Доказательства: {evidence}\n\n"
+        "━━━━━━━━━━━━━━━━\n"
+        f"👤 Отправитель: {username}\n"
+        f"🆔 Telegram ID: {message.from_user.id}"
+    )
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="✅ Принять",
+                callback_data="accept"
+            ),
+            InlineKeyboardButton(
+                text="❌ Отклонить",
+                callback_data="reject"
+            )
+        ]]
+    )
+
+    try:
+        await bot.send_message(
+            ADMIN_GROUP_ID, report,
+            reply_markup=keyboard
+        )
+
+        if message.photo:
+            await bot.send_photo(
+                ADMIN_GROUP_ID,
+                message.photo[-1].file_id
+            )
+        elif message.video:
+            await bot.send_video(
+                ADMIN_GROUP_ID,
+                message.video.file_id
+            )
+        elif message.document:
+            await bot.send_document(
+                ADMIN_GROUP_ID,
+                message.document.file_id
+            )
+
+    except Exception:
+        logging.exception("Ошибка отправки")
+        await message.answer("❌ Ошибка отправки жалобы.")
+        await state.clear()
+        return
+
+    await message.answer(
+        "✅ Жалоба отправлена администрации!\n"
+        "Спасибо за помощь Transfer Market ❤️",
+        reply_markup=menu
+    )
+
+    await state.clear()
+
+
+# ========== РЕШЕНИЕ АДМИНИСТРАЦИИ ==========
+
+@dp.callback_query(F.data.in_(["accept", "reject"]))
+async def admin_decision(callback: CallbackQuery):
+    if callback.from_user.id != OWNER_ID:
+        await callback.answer("⛔ Нет доступа!", show_alert=True)
+        return
+
+    result = (
+        "✅ ЖАЛОБА ПРИНЯТА"
+        if callback.data == "accept"
+        else "❌ ЖАЛОБА ОТКЛОНЕНА"
+    )
+
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(result)
+    await callback.answer("Готово!")
+
+
+# ========== РАСПИСАНИЕ ==========
 
 async def main():
-    app = web.Application()
+    logging.basicConfig(level=logging.INFO)
 
-    SimpleRequestHandler(
-        dispatcher=dp,
-        bot=bot,
-        secret_token=WEBHOOK_SECRET
-    ).register(app, path=WEBHOOK_PATH)
+    while True:
+        now = datetime.now(MOSCOW)
 
-    setup_application(app, dp, bot=bot)
-    app.on_startup.append(on_startup)
+        if now.hour < 7:
+            target = now.replace(
+                hour=7, minute=0, second=0, microsecond=0
+            )
+            await asyncio.sleep((target - now).total_seconds())
 
-    port = int(os.environ.get("PORT", 10000))
-    web.run_app(app, host="0.0.0.0", port=port)
+        polling = asyncio.create_task(
+            dp.start_polling(bot, drop_pending_updates=True)
+        )
+
+        now = datetime.now(MOSCOW)
+        midnight = (now + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+
+        await asyncio.sleep((midnight - now).total_seconds())
+
+        await dp.stop_polling()
+        await polling
+
 
 if __name__ == "__main__":
-    import asyncio
     asyncio.run(main())
-    
