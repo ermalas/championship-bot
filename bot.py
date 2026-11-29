@@ -21,7 +21,7 @@ from aiogram.types import (
 # НАСТРОЙКИ
 # =====================================
 
-TOKEN = os.getenv("9029796903:AAGeN_oN4BF7TdER89hYxnPC41HUhXeZdY0")
+TOKEN = os.getenv("BOT_TOKEN")
 
 ADMIN_GROUP_ID = -1004499808141
 
