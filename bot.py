@@ -21,8 +21,19 @@ from aiogram.types import (
 # =====================================
 
 TOKEN = "9029796903:AAGeN_oN4BF7TdER89hYxnPC41HUhXeZdY0"
+
 ADMIN_GROUP_ID = -1004499808141
-OWNER_ID = 6521440750
+
+# ID всех администраторов
+ADMIN_IDS = [
+    6521440750,
+    8705699939,
+    7346829772,
+    8646925814,
+    7624443296,
+    6463544523,
+    5642293471,
+]
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -298,13 +309,13 @@ async def get_description(message: Message, state: FSMContext):
 
 
 # =====================================
-# КНОПКИ АДМИНИСТРАЦИИ
+# ПРИНЯТИЕ И ОТКЛОНЕНИЕ ЖАЛОБ
 # =====================================
 
 @dp.callback_query(F.data.in_(["accept", "reject"]))
 async def admin_decision(callback: CallbackQuery):
 
-    if callback.from_user.id != OWNER_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         await callback.answer(
             "⛔ У тебя нет доступа!",
             show_alert=True
@@ -321,12 +332,16 @@ async def admin_decision(callback: CallbackQuery):
         reply_markup=None
     )
 
-    await callback.message.answer(result)
+    await callback.message.answer(
+        f"{result}\n\n"
+        f"Администратор: {callback.from_user.full_name}"
+    )
+
     await callback.answer("Решение сохранено!")
 
 
 # =====================================
-# ЗАПУСК
+# ЗАПУСК БОТА
 # =====================================
 
 async def main():
