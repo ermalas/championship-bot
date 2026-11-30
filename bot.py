@@ -3,7 +3,8 @@ import logging
 import os
 import sqlite3
 from threading import Thread
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from flask import Flask
 
@@ -38,7 +39,12 @@ ADMIN_IDS = [
     5642293471,
 ]
 
+OWNER_ID = int(os.getenv("6521440750", "0"))
+
 DB_PATH = os.getenv("DB_PATH", "tickets.db")
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+
+IDEA_CATEGORY = "💡 Предложить улучшение ТМ"
 
 if not TOKEN:
     raise ValueError("Не задан BOT_TOKEN!")
@@ -47,6 +53,12 @@ bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
 logging.basicConfig(level=logging.INFO)
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS or (
+        OWNER_ID != 0 and user_id == OWNER_ID
+    )
 
 
 # =====================================
@@ -58,7 +70,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "TMHelpBot 2.0 is running!"
+    return "TMHelpBot is running!"
 
 
 @app.route("/health")
@@ -103,6 +115,21 @@ def init_db():
             )
         """)
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS ideas_weekly (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                accepted_count INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+
 
 def save_ticket(data):
     with db_connect() as db:
@@ -124,7 +151,7 @@ def save_ticket(data):
             data["description"],
             data.get("evidence_type"),
             data.get("evidence_file_id"),
-            datetime.now().strftime("%d.%m.%Y %H:%M")
+            datetime.now(MOSCOW_TZ).strftime("%d.%m.%Y %H:%M")
         ))
 
         return cursor.lastrowid
@@ -133,6 +160,7 @@ def save_ticket(data):
 def get_ticket(ticket_id):
     with db_connect() as db:
         db.row_factory = sqlite3.Row
+
         return db.execute(
             "SELECT * FROM tickets WHERE id = ?",
             (ticket_id,)
@@ -172,6 +200,102 @@ def ticket_stats():
 
 
 # =====================================
+# НЕДЕЛЬНЫЙ РЕЙТИНГ ИДЕЙ
+# =====================================
+
+def add_accepted_idea(user_id, username):
+    with db_connect() as db:
+        db.execute("""
+            INSERT INTO ideas_weekly (
+                user_id,
+                username,
+                accepted_count
+            )
+            VALUES (?, ?, 1)
+
+            ON CONFLICT(user_id)
+            DO UPDATE SET
+                username = excluded.username,
+                accepted_count =
+                ideas_weekly.accepted_count + 1
+        """, (user_id, username))
+
+
+def get_ideas_leaderboard():
+    with db_connect() as db:
+        return db.execute("""
+            SELECT username, accepted_count
+            FROM ideas_weekly
+            ORDER BY accepted_count DESC
+        """).fetchall()
+
+
+# =====================================
+# АВТОМАТИЧЕСКИЙ СБРОС ПО ВОСКРЕСЕНЬЯМ
+# =====================================
+
+def latest_sunday_reset(now=None):
+    if now is None:
+        now = datetime.now(MOSCOW_TZ)
+
+    days_since_sunday = (now.weekday() + 1) % 7
+
+    reset_time = (
+        now - timedelta(days=days_since_sunday)
+    ).replace(
+        hour=23,
+        minute=59,
+        second=0,
+        microsecond=0
+    )
+
+    if now < reset_time:
+        reset_time -= timedelta(days=7)
+
+    return reset_time
+
+
+def reset_ideas_if_needed():
+    current_reset = latest_sunday_reset()
+
+    with db_connect() as db:
+        row = db.execute(
+            "SELECT value FROM bot_settings "
+            "WHERE key = 'ideas_last_reset'"
+        ).fetchone()
+
+        if row is None:
+            db.execute("""
+                INSERT INTO bot_settings (key, value)
+                VALUES ('ideas_last_reset', ?)
+            """, (current_reset.isoformat(),))
+            return
+
+        last_reset = datetime.fromisoformat(row[0])
+
+        if last_reset < current_reset:
+            db.execute("DELETE FROM ideas_weekly")
+
+            db.execute("""
+                UPDATE bot_settings
+                SET value = ?
+                WHERE key = 'ideas_last_reset'
+            """, (current_reset.isoformat(),))
+
+            logging.info("Недельный рейтинг идей сброшен.")
+
+
+async def weekly_reset_worker():
+    while True:
+        try:
+            reset_ideas_if_needed()
+        except Exception:
+            logging.exception("Ошибка сброса рейтинга идей")
+
+        await asyncio.sleep(30)
+
+
+# =====================================
 # КАТЕГОРИИ И ПРИЧИНЫ
 # =====================================
 
@@ -180,7 +304,7 @@ CATEGORIES = [
     "⚠️ Жалоба на игрока",
     "🛡️ Жалоба на администрацию",
     "🏆 Жалоба на лиги",
-    "💡 Предложить улучшение ТМ"
+    IDEA_CATEGORY
 ]
 
 
@@ -282,6 +406,12 @@ def admin_keyboard(ticket_id):
                     text="❌ Отклонить",
                     callback_data=f"decision:reject:{ticket_id}"
                 )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💬 Ответить",
+                    callback_data=f"admin_reply:{ticket_id}"
+                )
             ]
         ]
     )
@@ -296,9 +426,12 @@ class Complaint(StatesGroup):
     target = State()
     description = State()
     evidence = State()
+    idea = State()
 
 
-# =====================================
+class AdminReply(StatesGroup):
+    waiting_for_text = State()
+    # =====================================
 # ПРИВЕТСТВИЕ
 # =====================================
 
@@ -329,7 +462,7 @@ async def cancel(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "❌ Подача обращения отменена.\n\n"
+        "❌ Действие отменено.\n\n"
         "Ты можешь начать заново в любое время.",
         reply_markup=menu
     )
@@ -352,27 +485,23 @@ async def choose_category(message: Message, state: FSMContext):
         full_name=message.from_user.full_name
     )
 
-    # ПЯТЫЙ ПУНКТ — ПРЕДЛОЖЕНИЕ ПО ТМ
-    if category == "💡 Предложить улучшение ТМ":
-        await state.update_data(
-            reason="Предложение по улучшению ТМ",
-            target="Не требуется",
-            evidence_type=None,
-            evidence_file_id=None
-        )
+    # ПЯТЫЙ ПУНКТ — ПРЕДЛОЖЕНИЕ ИДЕИ
 
-        await state.set_state(Complaint.description)
+    if category == IDEA_CATEGORY:
+        await state.set_state(Complaint.idea)
 
         await message.answer(
-            "💡 ПРЕДЛОЖЕНИЕ ПО УЛУЧШЕНИЮ ТМ\n\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            "Расскажи, какую идею или нововведение "
-            "ты предлагаешь для Transfer Market.\n\n"
-            "Опиши подробно, как должна работать твоя идея "
-            "и чем она будет полезна.\n\n"
-            "📌 Доказательства не требуются!"
+            "💡 ПРЕДЛОЖИТЬ УЛУЧШЕНИЕ ТМ\n\n"
+            "Опиши свою идею максимально понятно.\n\n"
+            "📌 Если администрация примет идею, "
+            "ты попадёшь в недельный рейтинг авторов.\n\n"
+            "🥇 Победитель недели получит 15 Telegram Stars.\n\n"
+            "📎 Доказательства прикреплять не нужно."
         )
+
         return
+
+    # ОСТАЛЬНЫЕ ЧЕТЫРЕ ПУНКТА
 
     await state.set_state(Complaint.reason)
 
@@ -385,7 +514,7 @@ async def choose_category(message: Message, state: FSMContext):
 
 
 # =====================================
-# ВЫБОР ПРИЧИНЫ
+# ВЫБОР ПРИЧИНЫ ЖАЛОБЫ
 # =====================================
 
 @dp.callback_query(F.data.startswith("reason:"))
@@ -404,6 +533,7 @@ async def choose_reason(callback: CallbackQuery, state: FSMContext):
     try:
         index = int(callback.data.split(":")[1])
         reason = REASONS[category][index]
+
     except (ValueError, IndexError):
         await callback.answer("Ошибка выбора")
         return
@@ -420,13 +550,15 @@ async def choose_reason(callback: CallbackQuery, state: FSMContext):
 
 
 # =====================================
-# ПОЛУЧЕНИЕ ИМЕНИ НАРУШИТЕЛЯ / ЛИГИ
+# ПОЛУЧЕНИЕ ИМЕНИ ИГРОКА / ЛИГИ
 # =====================================
 
 @dp.message(Complaint.target)
 async def get_target(message: Message, state: FSMContext):
     if not message.text:
-        await message.answer("❌ Напиши название или ник текстом.")
+        await message.answer(
+            "❌ Напиши название или ник текстом."
+        )
         return
 
     if len(message.text) > 100:
@@ -446,7 +578,7 @@ async def get_target(message: Message, state: FSMContext):
 
 
 # =====================================
-# ОПИСАНИЕ СИТУАЦИИ / ИДЕИ
+# ОПИСАНИЕ ЖАЛОБЫ
 # =====================================
 
 @dp.message(Complaint.description)
@@ -464,25 +596,6 @@ async def get_description(message: Message, state: FSMContext):
         return
 
     await state.update_data(description=message.text)
-
-    data = await state.get_data()
-
-    # ИДЕЯ ПО ТМ ОТПРАВЛЯЕТСЯ СРАЗУ
-    if data.get("category") == "💡 Предложить улучшение ТМ":
-        await state.update_data(
-            evidence_type=None,
-            evidence_file_id=None
-        )
-
-        await message.answer(
-            "💡 Спасибо за идею!\n\n"
-            "Отправляю твоё предложение администрации..."
-        )
-
-        await submit_ticket(state)
-        return
-
-    # ДЛЯ ОСТАЛЬНЫХ КАТЕГОРИЙ ДОКАЗАТЕЛЬСТВА ОСТАЮТСЯ
     await state.set_state(Complaint.evidence)
 
     await message.answer(
@@ -496,7 +609,38 @@ async def get_description(message: Message, state: FSMContext):
 
 
 # =====================================
-# СОХРАНЕНИЕ ДОКАЗАТЕЛЬСТВ
+# ПОЛУЧЕНИЕ ИДЕИ
+# =====================================
+
+@dp.message(Complaint.idea)
+async def get_idea(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer(
+            "❌ Опиши идею текстом."
+        )
+        return
+
+    if len(message.text) < 10:
+        await message.answer(
+            "❌ Добавь подробностей (минимум 10 символов)."
+        )
+        return
+
+    await state.update_data(
+        reason="Предложение улучшения ТМ",
+        target="—",
+        description=message.text
+    )
+
+    await message.answer(
+        "💡 Идея получена! Отправляю её администрации..."
+    )
+
+    await submit_ticket(state)
+
+
+# =====================================
+# ПОЛУЧЕНИЕ ДОКАЗАТЕЛЬСТВ
 # =====================================
 
 @dp.message(
@@ -504,7 +648,6 @@ async def get_description(message: Message, state: FSMContext):
     F.photo | F.video | F.document
 )
 async def get_evidence(message: Message, state: FSMContext):
-
     if message.photo:
         evidence_type = "photo"
         file_id = message.photo[-1].file_id
@@ -552,7 +695,6 @@ async def skip_evidence(callback: CallbackQuery, state: FSMContext):
 # =====================================
 
 async def submit_ticket(state: FSMContext):
-
     data = await state.get_data()
 
     if not data.get("user_id"):
@@ -560,41 +702,31 @@ async def submit_ticket(state: FSMContext):
         return
 
     try:
-        ticket_id = save_ticket(data)
-        ticket_number = f"TM-{ticket_id:06d}"
+        # Внутренний ID нужен только для работы базы и кнопок.
+        # Пользователям и администраторам он не показывается.
 
-        is_idea = (
-            data["category"] == "💡 Предложить улучшение ТМ"
+        ticket_id = save_ticket(data)
+
+        report = (
+            "📨 НОВОЕ ОБРАЩЕНИЕ\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"📂 Категория: {data['category']}\n"
+            f"📌 Причина: {data['reason']}\n"
         )
 
-        if is_idea:
-            report = (
-                "💡 НОВОЕ ПРЕДЛОЖЕНИЕ ПО ТМ\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"🎫 Номер: {ticket_number}\n"
-                f"📂 Категория: {data['category']}\n"
-                f"📌 Тема: {data['reason']}\n\n"
-                f"📝 Идея:\n{data['description']}\n\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"📱 Username: @{data['username']}\n\n"
-                "🟡 Статус: ОЖИДАЕТ РАССМОТРЕНИЯ"
+        if data.get("target") and data["target"] != "—":
+            report += (
+                f"👤 Объект жалобы: {data['target']}\n"
             )
 
-        else:
-            report = (
-                "🚨 НОВОЕ ОБРАЩЕНИЕ\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"🎫 Номер: {ticket_number}\n"
-                f"📂 Категория: {data['category']}\n"
-                f"📌 Причина: {data['reason']}\n"
-                f"👤 Объект жалобы: {data['target']}\n\n"
-                f"📝 Описание:\n{data['description']}\n\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"📱 Username: @{data['username']}\n"
-                f"📎 Доказательства: "
-                f"{'Есть' if data.get('evidence_file_id') else 'Нет'}\n\n"
-                "🟡 Статус: ОЖИДАЕТ РАССМОТРЕНИЯ"
-            )
+        report += (
+            f"\n📝 Описание:\n{data['description']}\n\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📱 Username: @{data['username']}\n"
+            f"📎 Доказательства: "
+            f"{'Есть' if data.get('evidence_file_id') else 'Нет'}\n\n"
+            "🟡 Статус: ОЖИДАЕТ РАССМОТРЕНИЯ"
+        )
 
         await bot.send_message(
             ADMIN_GROUP_ID,
@@ -603,6 +735,7 @@ async def submit_ticket(state: FSMContext):
         )
 
         # ОТПРАВКА ДОКАЗАТЕЛЬСТВ, ЕСЛИ ОНИ ЕСТЬ
+
         if data.get("evidence_file_id"):
             file_id = data["evidence_file_id"]
             evidence_type = data["evidence_type"]
@@ -611,75 +744,80 @@ async def submit_ticket(state: FSMContext):
                 await bot.send_photo(
                     ADMIN_GROUP_ID,
                     file_id,
-                    caption=f"📎 Доказательство к {ticket_number}"
+                    caption="📎 Доказательство к обращению"
                 )
 
             elif evidence_type == "video":
                 await bot.send_video(
                     ADMIN_GROUP_ID,
                     file_id,
-                    caption=f"📎 Доказательство к {ticket_number}"
+                    caption="📎 Доказательство к обращению"
                 )
 
             else:
                 await bot.send_document(
                     ADMIN_GROUP_ID,
                     file_id,
-                    caption=f"📎 Доказательство к {ticket_number}"
+                    caption="📎 Доказательство к обращению"
                 )
 
         # СООБЩЕНИЕ ПОЛЬЗОВАТЕЛЮ
-        if is_idea:
-            user_text = (
-                "💡 ПРЕДЛОЖЕНИЕ ОТПРАВЛЕНО!\n\n"
-                "Спасибо за твою идею!\n"
-                "Твоё предложение передано администрации "
-                "Transfer Market на рассмотрение.\n\n"
-                f"🎫 Номер обращения: {ticket_number}\n"
+
+        if data["category"] == IDEA_CATEGORY:
+            confirmation = (
+                "✅ ИДЕЯ ОТПРАВЛЕНА!\n\n"
+                "Твоё предложение передано администрации ТМ.\n\n"
                 "🟡 Статус: Ожидает рассмотрения\n\n"
-                "Когда администрация примет решение, "
-                "ты получишь уведомление.\n\n"
-                "⚽ Спасибо за помощь в развитии ТМ!"
+                "Если идею примут, она будет засчитана "
+                "в недельный рейтинг.\n\n"
+                "🥇 Победитель недели получит 15 Telegram Stars."
             )
+
         else:
-            user_text = (
+            confirmation = (
                 "✅ ОБРАЩЕНИЕ ОТПРАВЛЕНО!\n\n"
-                "Твоя жалоба успешно передана администрации.\n\n"
-                f"🎫 Номер обращения: {ticket_number}\n"
+                "Твоё обращение успешно передано администрации.\n\n"
                 "🟡 Статус: Ожидает рассмотрения\n\n"
                 "Когда администрация примет решение, "
-                "ты получишь уведомление.\n\n"
-                "⚽ Спасибо за помощь Transfer Market!"
+                "ты получишь уведомление."
             )
 
         await bot.send_message(
             data["user_id"],
-            user_text,
+            confirmation,
             reply_markup=menu
         )
 
     except Exception:
         logging.exception("Ошибка отправки обращения")
 
-        await bot.send_message(
-            data["user_id"],
-            "❌ Не удалось передать обращение.\n"
-            "Попробуй ещё раз позже.",
-            reply_markup=menu
-        )
+        try:
+            await bot.send_message(
+                data["user_id"],
+                "❌ Не удалось передать обращение.\n"
+                "Попробуй ещё раз позже.",
+                reply_markup=menu
+            )
+
+        except Exception:
+            logging.exception(
+                "Не удалось уведомить пользователя об ошибке"
+            )
 
     finally:
         await state.clear()
 
 
 # =====================================
-# РЕШЕНИЕ АДМИНИСТРАТОРА
+# ОТВЕТ АДМИНИСТРАТОРА ЧЕРЕЗ КНОПКУ
 # =====================================
 
-@dp.callback_query(F.data.startswith("decision:"))
-async def admin_decision(callback: CallbackQuery):
-
-    if callback.from_user.id not in ADMIN_IDS:
+@dp.callback_query(F.data.startswith("admin_reply:"))
+async def start_admin_reply(
+    callback: CallbackQuery,
+    state: FSMContext
+):
+    if not is_admin(callback.from_user.id):
         await callback.answer(
             "⛔ У тебя нет доступа!",
             show_alert=True
@@ -687,9 +825,8 @@ async def admin_decision(callback: CallbackQuery):
         return
 
     try:
-        _, decision, ticket_id = callback.data.split(":")
-        ticket_id = int(ticket_id)
-    except (ValueError, TypeError):
+        ticket_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
         await callback.answer("Ошибка обращения")
         return
 
@@ -702,8 +839,119 @@ async def admin_decision(callback: CallbackQuery):
         )
         return
 
+    await state.clear()
+    await state.update_data(reply_ticket_id=ticket_id)
+    await state.set_state(AdminReply.waiting_for_text)
+
+    await callback.answer()
+
+    await callback.message.answer(
+        "💬 ОТВЕТ ИГРОКУ\n\n"
+        "Напиши следующим сообщением текст ответа.\n\n"
+        "Для отмены используй /cancel."
+    )
+
+
+@dp.message(AdminReply.waiting_for_text)
+async def send_admin_reply(
+    message: Message,
+    state: FSMContext
+):
+    if not is_admin(message.from_user.id):
+        return
+
+    if message.chat.id != ADMIN_GROUP_ID:
+        await message.answer(
+            "Отправь ответ в административной группе."
+        )
+        return
+
+    if not message.text:
+        await message.answer(
+            "❌ Ответ должен быть текстовым сообщением."
+        )
+        return
+
+    reply_text = message.text.strip()
+
+    if not reply_text:
+        await message.answer("❌ Напиши текст ответа.")
+        return
+
+    data = await state.get_data()
+    ticket_id = data.get("reply_ticket_id")
+
+    if not ticket_id:
+        await state.clear()
+        await message.answer(
+            "❌ Не удалось определить обращение. "
+            "Нажми кнопку «Ответить» ещё раз."
+        )
+        return
+
+    ticket = get_ticket(ticket_id)
+
+    if not ticket:
+        await state.clear()
+        await message.answer("❌ Обращение не найдено.")
+        return
+
+    try:
+        await bot.send_message(
+            ticket["user_id"],
+            "💬 ОТВЕТ АДМИНИСТРАЦИИ\n\n"
+            f"👮 Администратор: {message.from_user.full_name}\n\n"
+            f"📝 Ответ:\n{reply_text}\n\n"
+            "⚽ TRANSFER MARKET SUPPORT"
+        )
+
+        await message.answer(
+            "✅ Ответ успешно отправлен игроку."
+        )
+
+    except Exception:
+        logging.exception("Ошибка ответа игроку")
+
+        await message.answer(
+            "❌ Не удалось отправить ответ. "
+            "Возможно, игрок не запускал бота."
+        )
+
+    finally:
+        await state.clear()
+        # =====================================
+# РЕШЕНИЕ АДМИНИСТРАТОРА
+# =====================================
+
+@dp.callback_query(F.data.startswith("decision:"))
+async def admin_decision(callback: CallbackQuery):
+
+    if not is_admin(callback.from_user.id):
+        await callback.answer(
+            "⛔ У тебя нет доступа!",
+            show_alert=True
+        )
+        return
+
+    try:
+        _, decision, ticket_id = callback.data.split(":")
+        ticket_id = int(ticket_id)
+
+    except (ValueError, TypeError):
+        await callback.answer("Ошибка обращения")
+        return
+
     if decision not in ("accept", "reject"):
-        await callback.answer("Неизвестное решение.")
+        await callback.answer("Неизвестное решение")
+        return
+
+    ticket = get_ticket(ticket_id)
+
+    if not ticket:
+        await callback.answer(
+            "Обращение не найдено.",
+            show_alert=True
+        )
         return
 
     status = "accepted" if decision == "accept" else "rejected"
@@ -721,55 +969,64 @@ async def admin_decision(callback: CallbackQuery):
         )
         return
 
-    ticket_number = f"TM-{ticket_id:06d}"
+    is_idea = ticket["category"] == IDEA_CATEGORY
 
-    is_idea = (
-        ticket["category"] == "💡 Предложить улучшение ТМ"
-    )
+    # ЕСЛИ ИДЕЯ ИЛИ ЖАЛОБА ПРИНЯТА
 
-    if is_idea:
-        if decision == "accept":
-            result_text = "✅ ПРЕДЛОЖЕНИЕ ПРИНЯТО"
+    if decision == "accept":
+
+        if is_idea:
+            add_accepted_idea(
+                ticket["user_id"],
+                ticket["username"] or "Не указан"
+            )
+
+            result_text = "✅ ИДЕЯ ПРИНЯТА"
 
             user_text = (
-                "✅ ТВОЁ ПРЕДЛОЖЕНИЕ ПРИНЯТО!\n\n"
-                "Администрация Transfer Market одобрила твою идею.\n\n"
-                f"🎫 Номер: {ticket_number}\n\n"
-                "Спасибо за помощь в развитии ТМ!"
+                "✅ ТВОЯ ИДЕЯ ПРИНЯТА!\n\n"
+                "Администрация ТМ одобрила твоё предложение.\n\n"
+                "Оно засчитано в недельный рейтинг идей.\n\n"
+                "🥇 Победитель недели получит 15 Telegram Stars.\n"
+                "Удачи в рейтинге!"
             )
+
         else:
-            result_text = "❌ ПРЕДЛОЖЕНИЕ ОТКЛОНЕНО"
-
-            user_text = (
-                "❌ ТВОЁ ПРЕДЛОЖЕНИЕ НЕ ПРИНЯТО\n\n"
-                "К сожалению, администрация Transfer Market "
-                "не одобрила твою идею.\n\n"
-                f"🎫 Номер: {ticket_number}\n\n"
-                "Спасибо за то, что предложил улучшение!"
-            )
-
-    else:
-        if decision == "accept":
-            result_text = "✅ ЖАЛОБА ПРИНЯТА"
+            result_text = "✅ ОБРАЩЕНИЕ ПРИНЯТО"
 
             user_text = (
                 "✅ ТВОЁ ОБРАЩЕНИЕ ПРИНЯТО\n\n"
-                f"🎫 Номер: {ticket_number}\n\n"
-                "Администрация рассмотрела твою жалобу "
-                "и приняла её.\n\n"
+                "Администрация рассмотрела твоё обращение "
+                "и приняла его.\n\n"
                 "Спасибо за обращение в Transfer Market!"
             )
+
+    # ЕСЛИ ИДЕЯ ИЛИ ЖАЛОБА ОТКЛОНЕНА
+
+    else:
+
+        if is_idea:
+            result_text = "❌ ИДЕЯ ОТКЛОНЕНА"
+
+            user_text = (
+                "❌ ТВОЯ ИДЕЯ НЕ ПРИНЯТА\n\n"
+                "Администрация рассмотрела предложение, "
+                "но пока не одобрила его.\n\n"
+                "Ты можешь отправить другую идею."
+            )
+
         else:
-            result_text = "❌ ЖАЛОБА ОТКЛОНЕНА"
+            result_text = "❌ ОБРАЩЕНИЕ ОТКЛОНЕНО"
 
             user_text = (
                 "❌ ТВОЁ ОБРАЩЕНИЕ ОТКЛОНЕНО\n\n"
-                f"🎫 Номер: {ticket_number}\n\n"
-                "Администрация рассмотрела твою жалобу, "
-                "но не приняла её.\n\n"
+                "Администрация рассмотрела твоё обращение, "
+                "но не приняла его.\n\n"
                 "Если у тебя есть дополнительные доказательства, "
                 "ты можешь обратиться повторно."
             )
+
+    # УВЕДОМЛЕНИЕ ПОЛЬЗОВАТЕЛЯ
 
     try:
         await bot.send_message(
@@ -777,8 +1034,13 @@ async def admin_decision(callback: CallbackQuery):
             user_text,
             reply_markup=menu
         )
+
     except Exception:
-        logging.exception("Не удалось уведомить заявителя")
+        logging.exception(
+            "Не удалось уведомить заявителя"
+        )
+
+    # УБИРАЕМ КНОПКИ ПОСЛЕ РЕШЕНИЯ
 
     await callback.message.edit_reply_markup(
         reply_markup=None
@@ -786,7 +1048,6 @@ async def admin_decision(callback: CallbackQuery):
 
     await callback.message.answer(
         f"{result_text}\n\n"
-        f"🎫 Номер: {ticket_number}\n"
         f"👮 Администратор: {callback.from_user.full_name}"
     )
 
@@ -794,13 +1055,13 @@ async def admin_decision(callback: CallbackQuery):
 
 
 # =====================================
-# СТАТИСТИКА АДМИНИСТРАЦИИ
+# ОБЫЧНАЯ СТАТИСТИКА
 # =====================================
 
 @dp.message(Command("stats"))
 async def stats(message: Message):
 
-    if message.from_user.id not in ADMIN_IDS:
+    if not is_admin(message.from_user.id):
         return
 
     total, pending, accepted, rejected = ticket_stats()
@@ -817,75 +1078,100 @@ async def stats(message: Message):
 
 
 # =====================================
-# ОТВЕТ АДМИНИСТРАТОРА
+# НЕДЕЛЬНЫЙ РЕЙТИНГ ИДЕЙ
+# ТОЛЬКО ДЛЯ ВЛАДЕЛЬЦА
+# КОМАНДА: /ideas
 # =====================================
 
-@dp.message(Command("reply"))
-async def admin_reply(message: Message):
+@dp.message(Command("ideas"))
+@dp.message(Command("ideastats"))
+async def ideas_stats(message: Message):
 
-    if message.from_user.id not in ADMIN_IDS:
-        await message.answer("⛔ Нет доступа.")
-        return
-
-    parts = message.text.split(maxsplit=2)
-
-    if len(parts) < 3:
+    if OWNER_ID == 0 or message.from_user.id != OWNER_ID:
         await message.answer(
-            "📝 Формат команды:\n\n"
-            "/reply TM-000001 Текст ответа"
+            "⛔ Эта команда доступна только владельцу бота."
         )
         return
 
-    ticket_number = parts[1].upper()
-    reply_text = parts[2]
+    rows = get_ideas_leaderboard()
 
-    if not ticket_number.startswith("TM-"):
-        await message.answer("❌ Неверный номер обращения.")
-        return
-
-    try:
-        ticket_id = int(ticket_number.replace("TM-", ""))
-    except ValueError:
-        await message.answer("❌ Неверный номер обращения.")
-        return
-
-    ticket = get_ticket(ticket_id)
-
-    if not ticket:
-        await message.answer("❌ Обращение не найдено.")
-        return
-
-    try:
-        await bot.send_message(
-            ticket["user_id"],
-            "💬 ОТВЕТ АДМИНИСТРАЦИИ\n\n"
-            f"🎫 Обращение: {ticket_number}\n\n"
-            f"📝 Ответ:\n{reply_text}\n\n"
-            "⚽ TRANSFER MARKET SUPPORT"
-        )
-
+    if not rows:
         await message.answer(
-            f"✅ Ответ отправлен заявителю {ticket_number}!"
+            "💡 НЕДЕЛЬНЫЙ РЕЙТИНГ ИДЕЙ\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "Пока нет принятых идей за эту неделю.\n\n"
+            "🥇 Награда за 1 место: 15 Telegram Stars\n"
+            "🔄 Сброс: каждое воскресенье в 23:59 МСК."
+        )
+        return
+
+    lines = []
+
+    previous_count = None
+    rank = 0
+
+    for index, row in enumerate(rows, start=1):
+        username, count = row
+
+        if count != previous_count:
+            rank = index
+            previous_count = count
+
+        shown_name = (
+            f"@{username}"
+            if username and username != "Не указан"
+            else "Username не указан"
         )
 
-    except Exception:
-        logging.exception("Ошибка ответа игроку")
+        if rank == 1:
+            medal = "🥇"
+        elif rank == 2:
+            medal = "🥈"
+        elif rank == 3:
+            medal = "🥉"
+        else:
+            medal = "▫️"
 
-        await message.answer(
-            "❌ Не удалось отправить ответ. "
-            "Возможно, игрок не запускал бота."
+        if count == 1:
+            word = "идея"
+        elif 2 <= count <= 4:
+            word = "идеи"
+        else:
+            word = "идей"
+
+        lines.append(
+            f"{medal} {rank}. {shown_name} — {count} {word}"
         )
+
+    await message.answer(
+        "💡 НЕДЕЛЬНЫЙ РЕЙТИНГ ИДЕЙ\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        + "\n".join(lines)
+        + "\n\n🥇 Награда за 1 место: 15 Telegram Stars"
+        + "\n🔄 Сброс: каждое воскресенье в 23:59 МСК."
+        + "\n\nПри равенстве результатов несколько игроков "
+        "могут занять первое место."
+    )
 
 
 # =====================================
-# ЗАПУСК
+# ЗАПУСК БОТА
 # =====================================
 
 async def main():
+
     init_db()
+
+    reset_ideas_if_needed()
+
     start_web()
 
-    print("TMHelpBot 2.0 успешно запущен!")
+    asyncio.create_task(
+        weekly_reset_worker()
+    )
+
+    print("TMHelpBot успешно запущен!")
+    print("Рейтинг идей: сброс по воскресеньям в 23:59 МСК.")
 
     await dp.start_polling(
         bot,
