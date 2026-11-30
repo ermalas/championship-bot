@@ -2,6 +2,9 @@
 import asyncio
 import logging
 import os
+from threading import Thread
+
+from flask import Flask
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -40,6 +43,23 @@ if not TOKEN:
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+
+# =====================================
+# WEB SERVER ДЛЯ RENDER
+# =====================================
+
+app = Flask(__name__)
+
+@app.route("/")
+def home():
+    return "TMHelpBot is running!"
+
+def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
+
+def start_web():
+    Thread(target=run_web, daemon=True).start()
 
 
 # =====================================
@@ -139,8 +159,7 @@ async def cancel(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "❌ Подача жалобы отменена.\n\n"
-        "Если понадобится помощь, мы будем ждать тебя!",
+        "❌ Подача жалобы отменена.",
         reply_markup=menu
     )
 
@@ -356,6 +375,8 @@ async def admin_decision(callback: CallbackQuery):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
+
+    start_web()
 
     print("TMHelpBot успешно запущен!")
 
