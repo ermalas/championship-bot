@@ -39,7 +39,7 @@ ADMIN_IDS = [
     5642293471,
 ]
 
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+OWNER_ID = int(os.getenv(6521440750, "0"))
 
 DB_PATH = os.getenv("DB_PATH", "tickets.db")
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
